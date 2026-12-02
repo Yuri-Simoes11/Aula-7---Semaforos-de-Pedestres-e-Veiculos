@@ -22,8 +22,11 @@
 #define LED1_NODE DT_ALIAS(led1) // Azul
 #define LED2_NODE DT_ALIAS(led2) // Vermelho
 
-#define GPIO_PORT DT_NODELABEL(gpiob)
-static const struct device *gpio_b = DEVICE_DT_GET(GPIO_PORT);
+#define GPIOB_PORT DT_NODELABEL(gpiob)
+static const struct device *gpio_b = DEVICE_DT_GET(GPIOB_PORT);
+
+#define GPIOD_PORT DT_NODELABEL(gpiod)
+static const struct device *gpio_d = DEVICE_DT_GET(GPIOD_PORT);
 
 // Verifica se o LED está definido no Device Tree
 #if DT_NODE_HAS_STATUS(LED0_NODE, okay)
@@ -77,11 +80,13 @@ void ledVerde(void *p1, void *p2, void *p3) {
 
     while(1){
         k_sem_take(&verde, K_FOREVER);
+        gpio_pin_set(gpio_d, 1, 1); // Avisa o inicio da thread
         atomic_set(&pedestre, 0); // Carros liberados
         k_sem_give(&vermelhoped);
         gpio_pin_set_dt(&led, 1);
         k_msleep(3000);
         gpio_pin_set_dt(&led, 0);
+        gpio_pin_set(gpio_d, 1, 0); // Avisa o fim da thread
         k_sem_give(&amarelo);
     }
 
@@ -110,11 +115,13 @@ void ledAmarelo(void *p1, void *p2, void *p3) {
 
     while(1){
         k_sem_take(&amarelo, K_FOREVER);
+        gpio_pin_set(gpio_d, 3, 1); // Avisa o inicio da thread
         gpio_pin_set_dt(&led, 1);
         gpio_pin_set_dt(&led2, 1);
         k_msleep(1000);
         gpio_pin_set_dt(&led, 0);
         gpio_pin_set_dt(&led2, 0);
+        gpio_pin_set(gpio_d, 3, 0); // Avisa o fim da thread
         k_sem_give(&vermelho);
     }
 
@@ -138,12 +145,15 @@ void ledVermelho(void *p1, void *p2, void *p3) {
 
     while(1){
         k_sem_take(&vermelho, K_FOREVER);
+        gpio_pin_set(gpio_d, 2, 1); // Avisa o inicio da thread
         gpio_pin_set_dt(&led2, 1);
         k_sem_give(&vermelhoped);
         k_msleep(4000);
         k_event_post(&evento_controle, FIM_CICLO);
 
         k_sem_take(&retoma_carros, K_FOREVER);
+
+        gpio_pin_set(gpio_d, 2, 0); // Avisa o fim da thread
 
         if (atomic_get(&pedestre) == 0) {
             gpio_pin_set_dt(&led2, 0);
@@ -174,11 +184,14 @@ void ledVermelhoPed(void *p1, void *p2, void *p3) {
 
     while(1){
         k_sem_take(&vermelhoped, K_FOREVER);
+        
         if (atomic_get(&pedestre) == 0){
             gpio_pin_set(gpio_b, 0, 1);
+            gpio_pin_set(gpio_d, 0, 1); // Avisa o inicio da thread
         }
         else{
             gpio_pin_set(gpio_b, 0, 0);
+            gpio_pin_set(gpio_d, 0, 0); // Avisa o fim da thread
         }
         k_sem_give(&verdeped);
     }
@@ -308,6 +321,11 @@ void main(void) {
         return;
     }
 
+    if (!device_is_ready(gpio_d)) {
+        printk("GPIO D nao esta pronto!\n");
+        return;
+    }
+
     // Configura o pino como saída
     ret = gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
     if (ret < 0) {
@@ -326,6 +344,11 @@ void main(void) {
         printk("Error %d: failed to configure LED pin\n", ret);
         return;
     }
+
+    gpio_pin_configure(gpio_d, 1, GPIO_OUTPUT_INACTIVE); // PTD1 - Led Verde
+    gpio_pin_configure(gpio_d, 3, GPIO_OUTPUT_INACTIVE); // PTD3 - Led Amarelo
+    gpio_pin_configure(gpio_d, 2, GPIO_OUTPUT_INACTIVE); // PTD2 - Led Vermelho
+    gpio_pin_configure(gpio_d, 0, GPIO_OUTPUT_INACTIVE); // PTD0 - Led Vermelho Ped
 
     gpio_pin_configure(gpio_b, 0, GPIO_OUTPUT); // PTB0 é o vermelho
     gpio_pin_configure(gpio_b, 1, GPIO_OUTPUT); // PTB1 é o verde
