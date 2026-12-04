@@ -1,411 +1,570 @@
-// Código sendo feito pelo Yuri
-// Há um semáforo de carros funcionando abaixo com pedestres
-// Há o modo noturno configurado com ifdef
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/device.h>
-#include <stdint.h>
-#include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
 
-#define MODO_NORMAL 0
-#define MODO_NOTURNO 1
+/* =========================================
+ * CONFIGURACOES
+ * ========================================= */
 
-#define MODO_ATUAL MODO_NORMAL
-        // Basta alterar para MODO_NORMAL ou MODO_NOTURNO a segunda variável
-        // Para escolher o modo de funcionamento
+#define STACK_SIZE 1024
 
-// Define o LED usando Device Tree
-#define LED0_NODE DT_ALIAS(led0) // Verde
-#define LED1_NODE DT_ALIAS(led1) // Azul
-#define LED2_NODE DT_ALIAS(led2) // Vermelho
+#define TEMPO_AMARELO_MS 1000
+#define TEMPO_SEGURANCA_MS 200
+
+/* =========================================
+ * LED RGB INTEGRADO
+ * ========================================= */
+
+#define LED0_NODE DT_ALIAS(led0)
+#define LED1_NODE DT_ALIAS(led1)
+#define LED2_NODE DT_ALIAS(led2)
+
+#if !DT_NODE_HAS_STATUS(LED0_NODE, okay)
+#error "Alias led0 nao encontrado"
+#endif
+
+#if !DT_NODE_HAS_STATUS(LED1_NODE, okay)
+#error "Alias led1 nao encontrado"
+#endif
+
+#if !DT_NODE_HAS_STATUS(LED2_NODE, okay)
+#error "Alias led2 nao encontrado"
+#endif
+
+static const struct gpio_dt_spec led =
+    GPIO_DT_SPEC_GET(LED0_NODE, gpios);
+
+static const struct gpio_dt_spec led1 =
+    GPIO_DT_SPEC_GET(LED1_NODE, gpios);
+
+static const struct gpio_dt_spec led2 =
+    GPIO_DT_SPEC_GET(LED2_NODE, gpios);
+
+/* =========================================
+ * GPIO B - LEDS EXTERNOS DOS PEDESTRES
+ * ========================================= */
 
 #define GPIOB_PORT DT_NODELABEL(gpiob)
-static const struct device *gpio_b = DEVICE_DT_GET(GPIOB_PORT);
+
+static const struct device *gpio_b =
+    DEVICE_DT_GET(GPIOB_PORT);
+
+#define LED_PED_VERMELHO 0
+#define LED_PED_VERDE    1
+
+/* =========================================
+ * GPIO D - SINAIS RECEBIDOS DO YURI
+ * ========================================= */
 
 #define GPIOD_PORT DT_NODELABEL(gpiod)
-static const struct device *gpio_d = DEVICE_DT_GET(GPIOD_PORT);
 
-// Verifica se o LED está definido no Device Tree
-#if DT_NODE_HAS_STATUS(LED0_NODE, okay)
-static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(LED0_NODE, gpios);
-#else
-#error "Unsupported board: led0 devicetree alias is not defined"
-#endif
+static const struct device *gpio_d =
+    DEVICE_DT_GET(GPIOD_PORT);
 
-#if DT_NODE_HAS_STATUS(LED1_NODE, okay)
-static const struct gpio_dt_spec led1 = GPIO_DT_SPEC_GET(LED1_NODE, gpios);
-#else
-#error "Unsupported board: led1 devicetree alias is not defined"
-#endif
+/* ATENCAO: VERDE ALTERADO PARA PTD7 */
 
-#if DT_NODE_HAS_STATUS(LED2_NODE, okay)
-static const struct gpio_dt_spec led2 = GPIO_DT_SPEC_GET(LED2_NODE, gpios);
-#else
-#error "Unsupported board: led2 devicetree alias is not defined"
-#endif
+#define YURI_VERDE       7
+#define YURI_AMARELO     3
+#define YURI_VERMELHO    2
+#define YURI_PED_VERM    0
 
-atomic_t pedestre = ATOMIC_INIT(0);
-atomic_t pedido_pedestre = ATOMIC_INIT(0);
-int ciclos = 0;
-#define STACK_SIZE 1024
-#define LIMITE_CICLOS 4
+/* =========================================
+ * ESTADOS DOS SEMAFOROS
+ * ========================================= */
 
-K_EVENT_DEFINE(evento_controle);
-#define FIM_CICLO BIT(0)
+#define CAR_VERDE       1
+#define CAR_AMARELO     2
+#define CAR_VERMELHO    3
+
+#define PED_VERDE       1
+#define PED_VERMELHO    2
+
+atomic_t estado_carros = ATOMIC_INIT(CAR_VERMELHO);
+atomic_t estado_pedestres = ATOMIC_INIT(PED_VERMELHO);
+
+/* =========================================
+ * SEMAFOROS DE SINCRONIZACAO
+ * ========================================= */
 
 K_SEM_DEFINE(verde, 0, 1);
 K_SEM_DEFINE(amarelo, 0, 1);
 K_SEM_DEFINE(vermelho, 0, 1);
+
 K_SEM_DEFINE(vermelhoped, 0, 1);
 K_SEM_DEFINE(verdeped, 0, 1);
-K_MUTEX_DEFINE(mutex_estado);
-K_SEM_DEFINE(retoma_carros, 0, 1);
 
-void ledVerde(void *p1, void *p2, void *p3) {
+/* =========================================
+ * MUTEX
+ * ========================================= */
 
+K_MUTEX_DEFINE(mutex_rgb);
+K_MUTEX_DEFINE(mutex_pedestres);
+
+/* =========================================
+ * THREAD: LED VERDE DOS VEICULOS
+ * ========================================= */
+
+void ledVerde(void *p1, void *p2, void *p3)
+{
     ARG_UNUSED(p1);
     ARG_UNUSED(p2);
     ARG_UNUSED(p3);
 
-#if MODO_ATUAL == MODO_NOTURNO
-
-    while(1){
-        k_sleep(K_FOREVER);
-    }
-
-#else
-
-    while(1){
+    while (1) {
         k_sem_take(&verde, K_FOREVER);
-        gpio_pin_set(gpio_d, 5, 1); // Avisa o inicio da thread
-        atomic_set(&pedestre, 0); // Carros liberados
-        k_sem_give(&vermelhoped);
-        gpio_pin_set_dt(&led, 1);
-        k_msleep(3000);
-        gpio_pin_set_dt(&led, 0);
-        gpio_pin_set(gpio_d, 5, 0); // Avisa o fim da thread
-        k_sem_give(&amarelo);
-    }
 
-#endif
+        k_mutex_lock(&mutex_rgb, K_FOREVER);
 
-}
-
-void ledAmarelo(void *p1, void *p2, void *p3) {
-
-    ARG_UNUSED(p1);
-    ARG_UNUSED(p2);
-    ARG_UNUSED(p3);
-
-#if MODO_ATUAL == MODO_NOTURNO
-
-    while(1){
-        gpio_pin_set_dt(&led, 1);
-        gpio_pin_set_dt(&led2, 1);
-        k_msleep(1000);
-        gpio_pin_set_dt(&led, 0);
-        gpio_pin_set_dt(&led2, 0);
-        k_msleep(1000);
-    }
-    
-#else
-
-    while(1){
-        k_sem_take(&amarelo, K_FOREVER);
-        gpio_pin_set(gpio_d, 3, 1); // Avisa o inicio da thread
-        gpio_pin_set_dt(&led, 1);
-        gpio_pin_set_dt(&led2, 1);
-        k_msleep(1000);
-        gpio_pin_set_dt(&led, 0);
-        gpio_pin_set_dt(&led2, 0);
-        gpio_pin_set(gpio_d, 3, 0); // Avisa o fim da thread
-        k_sem_give(&vermelho);
-    }
-
-#endif
-
-}
-
-void ledVermelho(void *p1, void *p2, void *p3) {
-
-    ARG_UNUSED(p1);
-    ARG_UNUSED(p2);
-    ARG_UNUSED(p3);
-
-#if MODO_ATUAL == MODO_NOTURNO
-
-    while(1){
-        k_sleep(K_FOREVER);
-    }
-
-#else
-
-    while(1){
-        k_sem_take(&vermelho, K_FOREVER);
-        gpio_pin_set(gpio_d, 2, 1); // Avisa o inicio da thread
-        gpio_pin_set_dt(&led2, 1);
-        k_sem_give(&vermelhoped);
-        k_msleep(4000);
-        k_event_post(&evento_controle, FIM_CICLO);
-
-        k_sem_take(&retoma_carros, K_FOREVER);
-
-        gpio_pin_set(gpio_d, 2, 0); // Avisa o fim da thread
-
-        if (atomic_get(&pedestre) == 0) {
+        if (atomic_get(&estado_carros) == CAR_VERDE) {
+            gpio_pin_set_dt(&led, 1);
+            gpio_pin_set_dt(&led1, 0);
             gpio_pin_set_dt(&led2, 0);
-            k_sem_give(&verde);
+
+            printk("MEUS VEICULOS: VERDE\n");
         }
+
+        k_mutex_unlock(&mutex_rgb);
     }
-
-#endif
-
 }
 
-void ledVermelhoPed(void *p1, void *p2, void *p3) {
+/* =========================================
+ * THREAD: LED AMARELO DOS VEICULOS
+ * ========================================= */
 
+void ledAmarelo(void *p1, void *p2, void *p3)
+{
     ARG_UNUSED(p1);
     ARG_UNUSED(p2);
     ARG_UNUSED(p3);
 
-#if MODO_ATUAL == MODO_NOTURNO
+    while (1) {
+        k_sem_take(&amarelo, K_FOREVER);
 
-    while(1){
-        gpio_pin_set(gpio_b, 0, 1);
-        k_msleep(1000);
-        gpio_pin_set(gpio_b, 0, 0);
-        k_msleep(1000);
+        k_mutex_lock(&mutex_rgb, K_FOREVER);
+
+        if (atomic_get(&estado_carros) == CAR_AMARELO) {
+            gpio_pin_set_dt(&led, 1);
+            gpio_pin_set_dt(&led1, 0);
+            gpio_pin_set_dt(&led2, 1);
+
+            printk("MEUS VEICULOS: AMARELO\n");
+        }
+
+        k_mutex_unlock(&mutex_rgb);
     }
+}
 
-#else
+/* =========================================
+ * THREAD: LED VERMELHO DOS VEICULOS
+ * ========================================= */
 
-    while(1){
+void ledVermelho(void *p1, void *p2, void *p3)
+{
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
+    while (1) {
+        k_sem_take(&vermelho, K_FOREVER);
+
+        k_mutex_lock(&mutex_rgb, K_FOREVER);
+
+        if (atomic_get(&estado_carros) == CAR_VERMELHO) {
+            gpio_pin_set_dt(&led, 0);
+            gpio_pin_set_dt(&led1, 0);
+            gpio_pin_set_dt(&led2, 1);
+
+            printk("MEUS VEICULOS: VERMELHO\n");
+        }
+
+        k_mutex_unlock(&mutex_rgb);
+    }
+}
+
+/* =========================================
+ * THREAD: VERMELHO DOS PEDESTRES
+ * ========================================= */
+
+void ledVermelhoPed(void *p1, void *p2, void *p3)
+{
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
+    while (1) {
         k_sem_take(&vermelhoped, K_FOREVER);
-        
-        if (atomic_get(&pedestre) == 0){
-            gpio_pin_set(gpio_b, 0, 1);
-            gpio_pin_set(gpio_d, 0, 1); // Avisa o inicio da thread
+
+        k_mutex_lock(&mutex_pedestres, K_FOREVER);
+
+        if (atomic_get(&estado_pedestres) == PED_VERMELHO) {
+            gpio_pin_set(gpio_b, LED_PED_VERMELHO, 1);
+            gpio_pin_set(gpio_b, LED_PED_VERDE, 0);
+
+            printk("MEUS PEDESTRES: VERMELHO\n");
         }
-        else{
-            gpio_pin_set(gpio_b, 0, 0);
-            gpio_pin_set(gpio_d, 0, 0); // Avisa o fim da thread
-        }
-        k_sem_give(&verdeped);
+
+        k_mutex_unlock(&mutex_pedestres);
     }
-
-#endif
-
 }
 
-void ledVerdePed(void *p1, void *p2, void *p3) {
+/* =========================================
+ * THREAD: VERDE DOS PEDESTRES
+ * ========================================= */
 
+void ledVerdePed(void *p1, void *p2, void *p3)
+{
     ARG_UNUSED(p1);
     ARG_UNUSED(p2);
     ARG_UNUSED(p3);
 
-#if MODO_ATUAL == MODO_NOTURNO
-
-    while(1){
-        k_sleep(K_FOREVER);
-    }
-
-#else
-
-    while(1){
+    while (1) {
         k_sem_take(&verdeped, K_FOREVER);
-        if (atomic_get(&pedestre) == 1){
-            gpio_pin_set(gpio_b, 1, 1);
+
+        k_mutex_lock(&mutex_pedestres, K_FOREVER);
+
+        if (atomic_get(&estado_pedestres) == PED_VERDE) {
+            gpio_pin_set(gpio_b, LED_PED_VERMELHO, 0);
+            gpio_pin_set(gpio_b, LED_PED_VERDE, 1);
+
+            printk("MEUS PEDESTRES: VERDE\n");
         }
-        else{
-            gpio_pin_set(gpio_b, 1, 0);
-        }
+
+        k_mutex_unlock(&mutex_pedestres);
     }
-
-#endif
-
 }
 
-void controle(void *p1, void *p2, void *p3) {
+/* =========================================
+ * ATUALIZACAO DOS ESTADOS
+ * ========================================= */
 
-    ARG_UNUSED(p1);
-    ARG_UNUSED(p2);
-    ARG_UNUSED(p3);
-
-#if MODO_ATUAL == MODO_NOTURNO
-
-    while(1){
-        k_sleep(K_FOREVER);
-    }
-
-#else
-
-    while(1){
-
-        // Aguarda o fim de um ciclo dos carros
-        k_event_wait(&evento_controle, FIM_CICLO, true, K_FOREVER);
-
-        k_mutex_lock(&mutex_estado, K_FOREVER);
-
-        ciclos++;
-
-        // Verifica se chegou o momento da fase de pedestres
-        if(ciclos >= LIMITE_CICLOS|| atomic_get(&pedido_pedestre) == 1){
-
-            ciclos = 0;
-
-            k_mutex_unlock(&mutex_estado);
-
-            // Carros parados, pedestres liberados
-            atomic_set(&pedestre, 1);
-            k_sem_give(&vermelhoped);
-
-            // Duração da fase de pedestres
-            k_msleep(4000);
-
-            // Carros liberados, pedestres parados
-            atomic_set(&pedestre, 0);
-            atomic_set(&pedido_pedestre, 0);
-            k_sem_give(&vermelhoped);
-        }
-        else{
-            k_mutex_unlock(&mutex_estado);
-        }
-
-        // Libera os carros para o próximo ciclo
-        k_sem_give(&retoma_carros);
-    }
-
-#endif
-
-}
-
-// Definição das Threads
-K_THREAD_DEFINE(a_tid, STACK_SIZE, ledVerde,
-                NULL, NULL, NULL,
-                5, 0, 0);
-
-K_THREAD_DEFINE(b_tid, STACK_SIZE, ledVermelho,
-                NULL, NULL, NULL,
-                5, 0, 0);
-
-K_THREAD_DEFINE(c_tid, STACK_SIZE, ledAmarelo,
-                NULL, NULL, NULL,
-                5, 0, 0);
-
-K_THREAD_DEFINE(d_tid, STACK_SIZE, ledVermelhoPed,
-                NULL, NULL, NULL,
-                4, 0, 0);
-
-K_THREAD_DEFINE(e_tid, STACK_SIZE, ledVerdePed,
-                NULL, NULL, NULL,
-                4, 0, 0);
-
-K_THREAD_DEFINE(f_tid, STACK_SIZE, controle,
-                NULL, NULL, NULL,
-                2, 0, 0);
-
-void main(void) {
-    int ret;
-
-    // Verifica se o device está pronto
-    if (!gpio_is_ready_dt(&led) || !gpio_is_ready_dt(&led1) || !gpio_is_ready_dt(&led2)) {
-        printk("Error: LED device %s is not ready\n", led.port->name);
+void atualizar_carros(int novo_estado)
+{
+    if (atomic_get(&estado_carros) == novo_estado) {
         return;
     }
 
+    atomic_set(&estado_carros, novo_estado);
+
+    if (novo_estado == CAR_VERDE) {
+        k_sem_give(&verde);
+    }
+    else if (novo_estado == CAR_AMARELO) {
+        k_sem_give(&amarelo);
+    }
+    else {
+        k_sem_give(&vermelho);
+    }
+}
+
+void atualizar_pedestres(int novo_estado)
+{
+    if (atomic_get(&estado_pedestres) == novo_estado) {
+        return;
+    }
+
+    atomic_set(&estado_pedestres, novo_estado);
+
+    if (novo_estado == PED_VERDE) {
+        k_sem_give(&verdeped);
+    }
+    else {
+        k_sem_give(&vermelhoped);
+    }
+}
+
+/* =========================================
+ * TRANSICAO DOS SEMAFOROS
+ * ========================================= */
+
+void aplicar_estados(int novo_carro, int novo_pedestre)
+{
+    int carro_atual = atomic_get(&estado_carros);
+    int pedestre_atual = atomic_get(&estado_pedestres);
+
+    if (novo_carro == CAR_VERDE) {
+
+        if (pedestre_atual != PED_VERMELHO) {
+            atualizar_pedestres(PED_VERMELHO);
+            k_msleep(TEMPO_SEGURANCA_MS);
+        }
+
+        atualizar_carros(CAR_VERDE);
+
+        return;
+    }
+
+    if (carro_atual == CAR_VERDE) {
+
+        atualizar_pedestres(PED_VERMELHO);
+
+        atualizar_carros(CAR_AMARELO);
+
+        k_msleep(TEMPO_AMARELO_MS);
+
+        atualizar_carros(CAR_VERMELHO);
+
+        k_msleep(TEMPO_SEGURANCA_MS);
+    }
+    else if (carro_atual == CAR_AMARELO) {
+
+        atualizar_carros(CAR_VERMELHO);
+
+        k_msleep(TEMPO_SEGURANCA_MS);
+    }
+
+    atualizar_pedestres(novo_pedestre);
+}
+
+/* =========================================
+ * THREAD: CONTROLE
+ * ========================================= */
+
+void controle(void *p1, void *p2, void *p3)
+{
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
+    int candidato_carro = CAR_VERMELHO;
+    int candidato_pedestre = PED_VERMELHO;
+
+    int leituras_estaveis = 0;
+
+    while (1) {
+
+        /* Leitura dos quatro sinais do Yuri */
+
+        int verde = gpio_pin_get(gpio_d, YURI_VERDE);
+        int amarelo = gpio_pin_get(gpio_d, YURI_AMARELO);
+        int vermelho = gpio_pin_get(gpio_d, YURI_VERMELHO);
+        int ped_vermelho = gpio_pin_get(gpio_d, YURI_PED_VERM);
+
+        if (verde < 0 || amarelo < 0 ||
+            vermelho < 0 || ped_vermelho < 0) {
+
+            printk("ERRO: leitura dos sinais!\n");
+
+            aplicar_estados(CAR_VERMELHO, PED_VERMELHO);
+
+            leituras_estaveis = 0;
+
+            k_msleep(50);
+            continue;
+        }
+
+        int novo_carro = CAR_VERMELHO;
+        int novo_pedestre = PED_VERMELHO;
+
+        /*
+         * PRIORIDADE 1:
+         * Pedestres do Yuri verdes.
+         */
+
+        if (ped_vermelho == 0) {
+
+            novo_carro = CAR_VERMELHO;
+            novo_pedestre = PED_VERDE;
+        }
+
+        /*
+         * PRIORIDADE 2:
+         * Carros do Yuri verdes.
+         */
+
+        else if (verde == 1 &&
+                 amarelo == 0 &&
+                 vermelho == 0) {
+
+            novo_carro = CAR_VERMELHO;
+            novo_pedestre = PED_VERDE;
+        }
+
+        /*
+         * PRIORIDADE 3:
+         * Carros do Yuri amarelos.
+         */
+
+        else if (amarelo == 1 &&
+                 verde == 0 &&
+                 vermelho == 0) {
+
+            novo_carro = CAR_VERMELHO;
+            novo_pedestre = PED_VERMELHO;
+        }
+
+        /*
+         * PRIORIDADE 4:
+         * Carros do Yuri vermelhos e
+         * pedestres do Yuri vermelhos.
+         */
+
+        else if (vermelho == 1 &&
+                 verde == 0 &&
+                 amarelo == 0 &&
+                 ped_vermelho == 1) {
+
+            novo_carro = CAR_VERDE;
+            novo_pedestre = PED_VERMELHO;
+        }
+
+        /*
+         * Combinacao desconhecida:
+         * todos ficam vermelhos.
+         */
+
+        else {
+
+            novo_carro = CAR_VERMELHO;
+            novo_pedestre = PED_VERMELHO;
+        }
+
+        /* Filtro de tres leituras estaveis */
+
+        if (novo_carro == candidato_carro &&
+            novo_pedestre == candidato_pedestre) {
+
+            leituras_estaveis++;
+
+        } else {
+
+            candidato_carro = novo_carro;
+            candidato_pedestre = novo_pedestre;
+
+            leituras_estaveis = 1;
+        }
+
+        if (leituras_estaveis >= 3) {
+
+            aplicar_estados(novo_carro, novo_pedestre);
+
+            leituras_estaveis = 0;
+        }
+
+        printk("YURI: VERDE=%d AMARELO=%d VERMELHO=%d "
+               "PED_VERMELHO=%d\n",
+               verde, amarelo, vermelho, ped_vermelho);
+
+        k_msleep(50);
+    }
+}
+
+/* =========================================
+ * DEFINICAO DAS THREADS
+ * ========================================= */
+
+K_THREAD_DEFINE(a_tid, STACK_SIZE, ledVerde,
+                NULL, NULL, NULL, 5, 0, K_FOREVER);
+
+K_THREAD_DEFINE(b_tid, STACK_SIZE, ledVermelho,
+                NULL, NULL, NULL, 5, 0, K_FOREVER);
+
+K_THREAD_DEFINE(c_tid, STACK_SIZE, ledAmarelo,
+                NULL, NULL, NULL, 5, 0, K_FOREVER);
+
+K_THREAD_DEFINE(d_tid, STACK_SIZE, ledVermelhoPed,
+                NULL, NULL, NULL, 4, 0, K_FOREVER);
+
+K_THREAD_DEFINE(e_tid, STACK_SIZE, ledVerdePed,
+                NULL, NULL, NULL, 4, 0, K_FOREVER);
+
+K_THREAD_DEFINE(f_tid, STACK_SIZE, controle,
+                NULL, NULL, NULL, 2, 0, K_FOREVER);
+
+/* =========================================
+ * MAIN
+ * ========================================= */
+
+void main(void)
+{
+    int ret;
+
     if (!device_is_ready(gpio_b)) {
-        printk("GPIO B nao esta pronto!\n");
+        printk("Erro: GPIO B nao esta pronto!\n");
         return;
     }
 
     if (!device_is_ready(gpio_d)) {
-        printk("GPIO D nao esta pronto!\n");
+        printk("Erro: GPIO D nao esta pronto!\n");
         return;
     }
 
-    // Configura o pino como saída
-    ret = gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
-    if (ret < 0) {
-        printk("Error %d: failed to configure LED pin\n", ret);
+    if (!gpio_is_ready_dt(&led) ||
+        !gpio_is_ready_dt(&led1) ||
+        !gpio_is_ready_dt(&led2)) {
+
+        printk("Erro: LED RGB nao esta pronto!\n");
         return;
     }
+
+    /* Configura LED RGB */
+
+    ret = gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
+    if (ret < 0) return;
 
     ret = gpio_pin_configure_dt(&led1, GPIO_OUTPUT_INACTIVE);
-    if (ret < 0) {
-        printk("Error %d: failed to configure LED pin\n", ret);
-        return;
-    }
+    if (ret < 0) return;
 
     ret = gpio_pin_configure_dt(&led2, GPIO_OUTPUT_INACTIVE);
-    if (ret < 0) {
-        printk("Error %d: failed to configure LED pin\n", ret);
-        return;
-    }
+    if (ret < 0) return;
 
-    gpio_pin_configure(gpio_d, 5, GPIO_OUTPUT_INACTIVE); // PTD5 - Led Verde
-    gpio_pin_configure(gpio_d, 3, GPIO_OUTPUT_INACTIVE); // PTD3 - Led Amarelo
-    gpio_pin_configure(gpio_d, 2, GPIO_OUTPUT_INACTIVE); // PTD2 - Led Vermelho
-    gpio_pin_configure(gpio_d, 0, GPIO_OUTPUT_INACTIVE); // PTD0 - Led Vermelho Ped
+    /* Configura entradas do Yuri */
 
-    ret = gpio_pin_configure(gpio_d, 5, GPIO_OUTPUT_INACTIVE);
-    if (ret < 0) {
-        printk("Erro ao configurar PTD5: %d\n", ret);
-        return;
-    }
+    ret = gpio_pin_configure(gpio_d, YURI_VERDE,
+                             GPIO_INPUT | GPIO_PULL_DOWN);
+    if (ret < 0) return;
 
-    ret = gpio_pin_configure(gpio_d, 3, GPIO_OUTPUT_INACTIVE);
-    if (ret < 0) {
-        printk("Erro ao configurar PTD3: %d\n", ret);
-        return;
-    }
-    
-    ret = gpio_pin_configure(gpio_d, 2, GPIO_OUTPUT_INACTIVE);
-    if (ret < 0) {
-        printk("Erro ao configurar PTD2: %d\n", ret);
-        return;
-    }
+    ret = gpio_pin_configure(gpio_d, YURI_AMARELO,
+                             GPIO_INPUT | GPIO_PULL_DOWN);
+    if (ret < 0) return;
 
-    ret = gpio_pin_configure(gpio_d, 0, GPIO_OUTPUT_INACTIVE);
-    if (ret < 0) {
-        printk("Erro ao configurar PTD0: %d\n", ret);
-        return;
-    }
+    ret = gpio_pin_configure(gpio_d, YURI_VERMELHO,
+                             GPIO_INPUT | GPIO_PULL_DOWN);
+    if (ret < 0) return;
 
-    gpio_pin_configure(gpio_b, 0, GPIO_OUTPUT); // PTB0 é o vermelho
-    gpio_pin_configure(gpio_b, 1, GPIO_OUTPUT); // PTB1 é o verde
+    ret = gpio_pin_configure(gpio_d, YURI_PED_VERM,
+                             GPIO_INPUT | GPIO_PULL_DOWN);
+    if (ret < 0) return;
 
-    gpio_pin_configure(gpio_b, 2, GPIO_INPUT | GPIO_PULL_UP); // Botão de Pedestre
-                                                              // LIGA NO NEGATIVO PRA ACIONAR
-    printk("Configurar PTB2: %d\n", ret);
+    /* Configura LEDs externos dos pedestres */
 
-    gpio_pin_set(gpio_b, 0, 1); // Vermelho de pedestres ligado
-    gpio_pin_set(gpio_b, 1, 0); // Verde de pedestres desligado
+    ret = gpio_pin_configure(gpio_b, LED_PED_VERMELHO,
+                             GPIO_OUTPUT_INACTIVE);
+    if (ret < 0) return;
 
-    k_sem_give(&verde);
-    
-    while (1) {
-        int estado = gpio_pin_get(gpio_b, 2);
+    ret = gpio_pin_configure(gpio_b, LED_PED_VERDE,
+                             GPIO_OUTPUT_INACTIVE);
+    if (ret < 0) return;
 
-        if (estado < 0) {
-            printk("Erro ao ler PTB2: %d\n", estado);
-            break;
-        }
+    /* Estado inicial */
 
-        if (estado == 0) { // Jumper conectou PTB2 ao GND
-            atomic_set(&pedido_pedestre, 1);
+    gpio_pin_set_dt(&led, 0);
+    gpio_pin_set_dt(&led1, 0);
+    gpio_pin_set_dt(&led2, 1);
 
-            // Espera o jumper ser solto para não repetir o pedido
-            while (gpio_pin_get(gpio_b, 2) == 0) {
-                k_msleep(20);
-            }
+    gpio_pin_set(gpio_b, LED_PED_VERMELHO, 1);
+    gpio_pin_set(gpio_b, LED_PED_VERDE, 0);
 
-            // Pequeno intervalo para reduzir efeito de contato
-            k_msleep(50);
-        }
+    printk("=================================\n");
+    printk("SEMAFORO DO MATHEUS INICIADO!\n");
+    printk("SINAL VERDE RECEBIDO PELO PTD7\n");
+    printk("Aguardando sinais do Yuri...\n");
+    printk("=================================\n");
 
-        k_msleep(20);
-    }
+    /* Inicia threads dos LEDs */
+
+    k_thread_start(a_tid);
+    k_thread_start(b_tid);
+    k_thread_start(c_tid);
+    k_thread_start(d_tid);
+    k_thread_start(e_tid);
+
+    k_sem_give(&vermelho);
+    k_sem_give(&vermelhoped);
+
+    /* Inicia thread de controle */
+
+    k_thread_start(f_tid);
 }
